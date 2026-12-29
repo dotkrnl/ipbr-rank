@@ -24,10 +24,11 @@ fn command(cache: &Path, out: &Path, sources: &str) -> Command {
 fn best_effort_renders_healthy_sources_and_reports_unavailable_sources() {
     let cache = tempfile::tempdir().unwrap();
     let output = tempfile::tempdir().unwrap();
-    // Both files are fresh, so neither path requires network access.
-    std::fs::copy(
-        fixtures().join("aa_critpt.html"),
-        cache.path().join("aa_critpt.html"),
+    // A fresh licensed API evaluation cache is healthy; a bad legacy page
+    // must not be treated as fresh just because its file timestamp is recent.
+    std::fs::write(
+        cache.path().join("aa_critpt.json"),
+        r#"{"tier":"commercial","intelligence_index_version":5.1,"data":[{"id":"fixture","slug":"gpt-5-5","name":"GPT-5.5 (high)","evaluations":{"critpt":0.25}}]}"#,
     )
     .unwrap();
     std::fs::write(
@@ -139,4 +140,26 @@ fn best_effort_exposes_stale_credentialed_source_in_scoreboard_and_site() {
     );
     let about = std::fs::read_to_string(output.path().join("site/about.html")).unwrap();
     assert!(about.contains("<td>artificial_analysis</td><td>stale</td>"));
+}
+
+#[test]
+fn best_effort_legacy_evaluation_cache_is_stale_even_with_recent_mtime() {
+    let cache = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixtures().join("aa_critpt.html"),
+        cache.path().join("aa_critpt.html"),
+    )
+    .unwrap();
+    command(cache.path(), output.path(), "aa_critpt")
+        .arg("--best-effort")
+        .assert()
+        .success();
+    let scoreboard: toml::Value =
+        toml::from_str(&std::fs::read_to_string(output.path().join("scoreboard.toml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        scoreboard["sources"]["aa_critpt"]["status"].as_str(),
+        Some("stale")
+    );
 }
