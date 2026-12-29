@@ -61,12 +61,12 @@ impl Source for LmArenaSource {
                     self.id()
                 )));
             };
-            let mut payload = serde_json::from_slice::<Value>(&read_cached_bytes(
-                &cache_json_path(dir, self.cache_key()),
-            )?)?;
-            if !opts.offline {
-                append_live_web_pages_to_payload(http, &mut payload).await;
-            }
+            let payload = serde_json::from_slice::<Value>(&read_cached_bytes(&cache_json_path(
+                dir,
+                self.cache_key(),
+            ))?)?;
+            // Cache hits should make no new network requests. The optional
+            // web overlay is fetched only on a completed daily dataset refresh.
             return parse_rows(&payload);
         }
 
@@ -80,7 +80,7 @@ impl Source for LmArenaSource {
         let partial_cache = opts
             .cache_dir
             .map(|dir| partial_cache_path(dir, self.cache_key()));
-        let (mut payload, refresh_cache) =
+        let (payload, refresh_cache) =
             match fetch_live_payload(http, &headers, partial_cache.as_deref(), PAGE_DELAY).await {
                 Ok(payload) => (payload, true),
                 Err(err) => {
@@ -102,9 +102,6 @@ impl Source for LmArenaSource {
                     )
                 }
             };
-        if !refresh_cache {
-            append_live_web_pages_to_payload(http, &mut payload).await;
-        }
         let rows = match parse_rows(&payload).and_then(crate::require_rows) {
             Ok(rows) => rows,
             Err(error) => {
@@ -145,8 +142,16 @@ async fn fetch_live_payload(
         }
 
         loop {
+            // Only request the categories parse_rows actually consumes. The
+            // public dataset viewer's filter endpoint avoids downloading
+            // thousands of unused rows and keeps the 5-second page spacing.
+            let predicate = if *config == "text" {
+                "%22category%22%3D%27overall%27%20OR%20%22category%22%3D%27creative_writing%27"
+            } else {
+                "%22category%22%3D%27overall%27"
+            };
             let url = format!(
-                "https://datasets-server.huggingface.co/rows?dataset={DATASET}&config={config}&split=latest&offset={offset}&length=100"
+                "https://datasets-server.huggingface.co/filter?dataset={DATASET}&config={config}&split=latest&where={predicate}&offset={offset}&length=100"
             );
             let page = match http.get_json(&url, headers).await {
                 Ok(page) => page,
@@ -161,6 +166,11 @@ async fn fetch_live_payload(
                 }
                 Err(err) => return Err(err),
             };
+            if page.get("partial").and_then(Value::as_bool) == Some(true) {
+                return Err(SourceError::Parse(format!(
+                    "LMArena {config} filtered index is partial"
+                )));
+            }
             let rows = page.get("rows").and_then(Value::as_array).ok_or_else(|| {
                 SourceError::Parse(format!("LMArena {config} payload missing rows[]"))
             })?;
@@ -190,12 +200,6 @@ async fn fetch_live_payload(
     append_live_web_pages(http, &mut configs).await;
     wrapper.insert("configs".to_string(), Value::Object(configs));
     Ok(Value::Object(wrapper))
-}
-
-async fn append_live_web_pages_to_payload(http: &dyn Http, payload: &mut Value) {
-    if let Some(configs) = payload.get_mut("configs").and_then(Value::as_object_mut) {
-        append_live_web_pages(http, configs).await;
-    }
 }
 
 async fn append_live_web_pages(http: &dyn Http, configs: &mut Map<String, Value>) {
@@ -305,7 +309,8 @@ fn unescape_jsx_string(escaped: &str) -> String {
 }
 
 fn partial_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
-    cache_dir.join(format!("{key}.partial.json"))
+    // The old partial offsets cover unfiltered rows and cannot be resumed.
+    cache_dir.join(format!("{key}.filtered.partial.json"))
 }
 
 fn load_partial_configs(partial_cache: Option<&Path>) -> Result<Map<String, Value>, SourceError> {
@@ -716,7 +721,7 @@ mod tests {
             url: &str,
             _headers: &[(&str, &str)],
         ) -> Result<Value, SourceError> {
-            if url.contains("/rows?") && url.contains("config=text") {
+            if url.contains("/filter?") && url.contains("config=text") {
                 return Err(SourceError::Http(
                     "HTTP status server error (501 Not Implemented); LockedDatasetTimeoutError"
                         .to_string(),
@@ -924,6 +929,10 @@ mod tests {
 
         assert_eq!(rows.len(), 2);
         let urls = http.urls.lock().expect("urls lock");
+        assert!(
+            urls.iter()
+                .all(|url| url.contains("/filter?") && url.contains("where=%22category%22"))
+        );
         assert!(
             urls.iter()
                 .any(|url| url.contains("config=text") && url.contains("offset=1")),

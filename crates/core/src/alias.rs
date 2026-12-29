@@ -29,6 +29,7 @@ const KNOWN_SUFFIXES: &[&str] = &[
 ];
 
 const DISTINCT_VARIANT_TOKENS: &[&str] = &[
+    "adapter", // provider-adapter harnesses are not direct product observations
     "beta", "chat", "codex", "fast", "flash", "full", "image", "instant", "lite", "mini",
     "minimal", "multi", "nano", "latest", "open", "preview", "pro", "small", "speciale", "turbo",
     "vision",
@@ -668,6 +669,7 @@ mod tests {
         let idx = AliasIndex::build(&recs);
         for (input, vendor) in [
             ("gpt-5.4-chat", Some("openai")),
+            ("GPT-5.4 - Provider Adapter (Max)", Some("openai")),
             ("gpt-5.4-mini-high", Some("openai")),
             ("gpt-5.4-nano-high", Some("openai")),
             ("gpt-5.4-instant", Some("openai")),

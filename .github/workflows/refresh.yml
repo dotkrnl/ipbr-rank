@@ -66,6 +66,7 @@ jobs:
       - name: Run pipeline
         env:
           AA_API_KEY: ${{ secrets.AA_API_KEY }}
+          AA_PUBLIC_DATA_LICENSED: ${{ vars.AA_PUBLIC_DATA_LICENSED }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: ./target/release/ipbr-rank --cache cache --out out all --best-effort ${{ steps.baseline.outputs.prev_arg }}
 

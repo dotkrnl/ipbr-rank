@@ -1,4 +1,4 @@
-//! Public Artificial Analysis evaluation leaderboards.
+//! Licensed Artificial Analysis API evaluations and historical public-page fixtures.
 //!
 //! These pages stream their leaderboard observations as Next.js/RSC model
 //! objects (the `initialModels` chart cohort) and mark the page up with
@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::{
     FetchOptions, Http, SecretStore, Source, SourceError, VerificationStatus, cache_html_path,
-    read_cached_string, use_cached_html, write_cache_html,
+    cache_json_path, read_cached_bytes, read_cached_string, use_cached_json, write_cache_json,
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -60,7 +60,6 @@ struct DatasetMetric {
 struct EvaluationConfig {
     source_id: &'static str,
     cache_key: &'static str,
-    url: &'static str,
     datasets: &'static [DatasetMetric],
 }
 
@@ -238,77 +237,66 @@ const TERMINAL_BENCH_SCIENCE_DATASETS: &[DatasetMetric] = &[DatasetMetric {
 const GDPVAL_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_gdpval_v2",
     cache_key: "aa_gdpval_v2",
-    url: "https://artificialanalysis.ai/evaluations/gdpval-aa",
     datasets: GDPVAL_DATASETS,
 };
 
 const CRITPT_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_critpt",
     cache_key: "aa_critpt",
-    url: "https://artificialanalysis.ai/evaluations/critpt",
     datasets: CRITPT_DATASETS,
 };
 
 const OMNISCIENCE_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_omniscience",
     cache_key: "aa_omniscience",
-    url: "https://artificialanalysis.ai/evaluations/omniscience",
     datasets: OMNISCIENCE_DATASETS,
 };
 
 const ENTERPRISE_OPS_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_enterprise_ops_gym",
     cache_key: "aa_enterprise_ops_gym",
-    url: "https://artificialanalysis.ai/evaluations/enterprise-ops-gym-aa",
     datasets: ENTERPRISE_OPS_DATASETS,
 };
 
 const AUTOMATION_BENCH_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_automation_bench",
     cache_key: "aa_automation_bench",
-    url: "https://artificialanalysis.ai/evaluations/automationbench-aa",
     datasets: AUTOMATION_BENCH_DATASETS,
 };
 
 const ITBENCH_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_itbench",
     cache_key: "aa_itbench",
-    url: "https://artificialanalysis.ai/evaluations/itbench-aa",
     datasets: ITBENCH_DATASETS,
 };
 
 const TERMINAL_BENCH_4_0_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_terminal_bench_4_0",
     cache_key: "aa_terminal_bench_4_0",
-    url: "https://artificialanalysis.ai/evaluations/terminalbench-4-0",
     datasets: TERMINAL_BENCH_4_0_DATASETS,
 };
 
 const BRIEFCASE_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_briefcase",
     cache_key: "aa_briefcase",
-    url: "https://artificialanalysis.ai/evaluations/aa-briefcase",
     datasets: BRIEFCASE_DATASETS,
 };
 
 const MLCR_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_mlcr",
     cache_key: "aa_mlcr",
-    url: "https://artificialanalysis.ai/evaluations/mlcr-aa",
     datasets: MLCR_DATASETS,
 };
 
 const GDP_PDF_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_gdp_pdf",
     cache_key: "aa_gdp_pdf",
-    url: "https://artificialanalysis.ai/evaluations/gdp-pdf",
     datasets: GDP_PDF_DATASETS,
 };
 
 const TERMINAL_BENCH_SCIENCE_CONFIG: EvaluationConfig = EvaluationConfig {
     source_id: "aa_terminal_bench_science",
     cache_key: "aa_terminal_bench_science",
-    url: "https://artificialanalysis.ai/evaluations/terminal-bench-science",
     datasets: TERMINAL_BENCH_SCIENCE_DATASETS,
 };
 
@@ -328,7 +316,12 @@ macro_rules! evaluation_source {
             }
 
             fn cache_paths(&self, cache_dir: &Path) -> Vec<PathBuf> {
-                vec![cache_html_path(cache_dir, self.cache_key())]
+                let api = cache_json_path(cache_dir, self.cache_key());
+                if api.exists() {
+                    vec![api]
+                } else {
+                    vec![cache_html_path(cache_dir, self.cache_key())]
+                }
             }
 
             fn status(&self) -> VerificationStatus {
@@ -367,32 +360,120 @@ evaluation_source!(AaMlcrSource, MLCR_CONFIG);
 evaluation_source!(AaGdpPdfSource, GDP_PDF_CONFIG);
 evaluation_source!(AaTerminalBenchScienceSource, TERMINAL_BENCH_SCIENCE_CONFIG);
 
+// The public page adapters remain available for historical cache/fixtures.
+// Live data is obtained once via the licensed list API, then split into the
+// existing source IDs so metric weights and per-source provenance stay intact.
 async fn fetch_evaluation(
-    http: &dyn Http,
+    _http: &dyn Http,
     opts: FetchOptions<'_>,
     config: EvaluationConfig,
 ) -> Result<Vec<RawRow>, SourceError> {
-    if use_cached_html(opts, config.cache_key, CACHE_TTL) {
-        let Some(dir) = opts.cache_dir else {
-            return Err(SourceError::CacheMiss(format!(
-                "{} requires --cache in --offline mode",
-                config.source_id
-            )));
-        };
+    let dir = opts.cache_dir.ok_or_else(|| {
+        SourceError::CacheMiss(format!(
+            "{} requires --cache and the licensed artificial_analysis source",
+            config.source_id
+        ))
+    })?;
+    let api_path = cache_json_path(dir, config.cache_key);
+    if api_path.exists() && use_cached_json(opts, config.cache_key, CACHE_TTL) {
+        let payload: Value = serde_json::from_slice(&read_cached_bytes(&api_path)?)?;
+        return crate::require_rows(super::parse_rows_for_source(&payload, config.source_id)?);
+    }
+    if opts.offline {
         let html = read_cached_string(&cache_html_path(dir, config.cache_key))?;
         return parse_evaluation_rows(&html, config);
     }
-
-    let html = http
-        .get_text(config.url, &[("User-Agent", "ipbr-rank")])
-        .await?;
-    let rows = crate::require_rows(parse_evaluation_rows(&html, config)?)?;
-    if let Some(dir) = opts.cache_dir {
-        // Only replace the last known-good payload after the live response
-        // passes both the JSON-LD schema gate and full RSC coverage checks.
-        write_cache_html(dir, config.cache_key, &html)?;
+    // A failed/absent primary API refresh must not relabel its old data as
+    // fresh. Never fall back to scraping web pages or to a different version.
+    let primary = cache_json_path(dir, super::CACHE_KEY);
+    if !crate::cache_is_fresh(&primary, super::API_CACHE_TTL) {
+        return Err(SourceError::CacheMiss(format!(
+            "{}: no fresh licensed AA models response",
+            config.source_id
+        )));
     }
+    let payload: Value = serde_json::from_slice(&read_cached_bytes(&primary)?)?;
+    if !super::is_full_api_payload(&payload) {
+        return Err(SourceError::Parse(
+            "AA legacy cache cannot refresh evaluation sources".into(),
+        ));
+    }
+    let rows = crate::require_rows(super::parse_rows_for_source(&payload, config.source_id)?)?;
+    // Write only validated snapshots; the previous HTML/JSON cache is intact
+    // when the equivalent metric is missing from the API.
+    write_cache_json(dir, config.cache_key, &payload)?;
     Ok(rows)
+}
+
+pub(super) fn insert_api_metrics(
+    fields: &mut BTreeMap<String, Value>,
+    item: &Value,
+    source_id: &str,
+) -> bool {
+    // Documented list API keys. In particular 4.0 is NOT 4.1, CritPt is
+    // NOT CritPt v2, and non-hallucination is already the complement.
+    let specs: &[(&str, &str, Transform)] = match source_id {
+        "aa_gdpval_v2" => &[("gdpval_aa_elo", "GDPvalAA2", Transform::Identity)],
+        "aa_critpt" => &[("critpt", "CritPt", Transform::Percent)],
+        "aa_omniscience" => &[
+            (
+                "aa_omniscience_index",
+                "AAOmniscienceIndex",
+                Transform::Identity,
+            ),
+            (
+                "aa_omniscience_accuracy",
+                "AAOmniscienceAccuracy",
+                Transform::Percent,
+            ),
+            (
+                "aa_omniscience_non_hallucination_rate",
+                "AAOmniscienceNonHallucination",
+                Transform::Percent,
+            ),
+        ],
+        "aa_enterprise_ops_gym" => &[(
+            "enterprise_ops_gym_aa",
+            "EnterpriseOpsGymAA",
+            Transform::Percent,
+        )],
+        "aa_automation_bench" => &[(
+            "automationbench_aa",
+            "AutomationBenchAA",
+            Transform::Percent,
+        )],
+        "aa_itbench" => &[("itbench_aa", "ITBenchAA", Transform::Percent)],
+        "aa_terminal_bench_4_0" => &[(
+            "terminalbench_v4_0",
+            "AATerminalBench40",
+            Transform::Percent,
+        )],
+        "aa_briefcase" => &[("aa_briefcase_elo", "AABriefcase", Transform::Identity)],
+        "aa_mlcr" => &[("mlcr_overall", "MLCRAA", Transform::Percent)],
+        "aa_gdp_pdf" => &[("gdp_pdf", "GDPdfAA", Transform::Percent)],
+        "aa_terminal_bench_science" => &[(
+            "terminalbench_science",
+            "AATerminalBenchScience",
+            Transform::Percent,
+        )],
+        _ => return false,
+    };
+    let mut found = false;
+    for (key, metric, transform) in specs {
+        if let Some(value) = item
+            .get("evaluations")
+            .and_then(|e| e.get(key))
+            .and_then(number_like)
+            .and_then(|value| transform.apply(value))
+        {
+            fields.insert((*metric).to_string(), Value::from(value));
+            found = true;
+        }
+    }
+    if found && let Some(label) = item.get("name").and_then(Value::as_str) {
+        fields.insert("UpstreamModelLabel".to_string(), Value::from(label));
+    }
+    found
 }
 
 #[derive(Debug)]
@@ -1135,7 +1216,7 @@ fn infer_vendor(label: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    struct StaticHtmlHttp(&'static str);
+    struct StaticHtmlHttp;
 
     #[async_trait::async_trait]
     impl Http for StaticHtmlHttp {
@@ -1152,7 +1233,7 @@ mod tests {
             _url: &str,
             _headers: &[(&str, &str)],
         ) -> Result<String, SourceError> {
-            Ok(self.0.to_string())
+            panic!("legacy AA adapter must not scrape live HTML")
         }
     }
 
@@ -1593,7 +1674,8 @@ mod tests {
     async fn invalid_live_payload_does_not_replace_last_good_cache() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cached = include_str!("../../../../data/fixtures/aa_critpt.html");
-        write_cache_html(tmp.path(), CRITPT_CONFIG.cache_key, cached).expect("cache should write");
+        crate::write_cache_html(tmp.path(), CRITPT_CONFIG.cache_key, cached)
+            .expect("cache should write");
         let cache_path = cache_html_path(tmp.path(), CRITPT_CONFIG.cache_key);
         let status = std::process::Command::new("touch")
             .args(["-t", "202001010000"])
@@ -1602,13 +1684,8 @@ mod tests {
             .expect("touch should run");
         assert!(status.success(), "touch should mark fixture cache stale");
 
-        let invalid_live = r#"<script type="application/ld+json">{
-          "@type":"Dataset","name":"CritPt: Score","data":[{
-            "label":"GPT-5.5 (xhigh)","CritPt":0.25,"detailsUrl":"/models/gpt-5-5"
-          }]
-        }</script>"#;
         let error = fetch_evaluation(
-            &StaticHtmlHttp(invalid_live),
+            &StaticHtmlHttp,
             FetchOptions {
                 cache_dir: Some(tmp.path()),
                 offline: false,
@@ -1618,7 +1695,11 @@ mod tests {
         .await
         .expect_err("invalid live data must fail validation");
 
-        assert!(error.to_string().contains("missing required RSC"));
+        assert!(
+            error
+                .to_string()
+                .contains("no fresh licensed AA models response")
+        );
         assert_eq!(
             std::fs::read_to_string(cache_path).expect("cache should remain readable"),
             cached

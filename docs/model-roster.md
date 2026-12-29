@@ -106,3 +106,41 @@ identity handling uses the proposed aliases, then run `score`. Inspect
 `scores.*_status` and `evidence.roles.*` in `scoreboard.toml`, and verify the
 admitted products again in the published refresh. The deterministic fixture
 golden tests pipeline behavior; live coverage determines roster admission.
+
+## 2026-12-29 roster refresh
+
+The user requested current-generation additions while AA's old API was retired.
+The registered non-AA feeds (including all four official Arena latest partitions
+from the Hugging Face Parquet export) plus ARC, HiL, Sonar, MCP Atlas, EQBench
+and OpenRouter were audited under the unchanged evidence gates. No candidate
+qualified for a ranked role using this live non-AA subset alone. The following
+verified product identities are therefore included as provisional catalog entries,
+not ranked based on incomplete evidence. This is an explicit roster exception
+while the sources are degraded; no weights or thresholds are changed.
+
+- `anthropic/claude-fable-5.2`
+- `anthropic/claude-opus-5.6`
+- `anthropic/claude-sonnet-5.6`
+- `openai/gpt-6.2-astra`
+- `openai/gpt-6.2-sol`
+- `openai/gpt-6.3-astra`
+- `google/gemini-4-hydrogen`
+- `deepseek/deepseek-v4.1-flash-1214`
+- `thinkingmachines/inkling-2-small`
+- `thinkingmachines/inkling-2-mini`
+- `amazon/ergo-1.0`
+- `z-ai/glm-5.4`
+- `meta/muse-ember-1.0`
+- `google/gemini-4-neon`
+- `google/gemini-helium`
+- `moonshotai/kimi-k3.2-flash`
+- `qwen/qwen4-max`
+- `qwen/qwen4-35b-a3b`
+- `meta/muse-ember-1.1`
+- `tencent/hy4`
+- `tencent/hy4-flash`
+- `tencent/hy4.1-flash`
+
+Mercury 3 Preview and Hy4 Preview were held pending clearer independent
+product identity and coverage. No existing models were retired. Provider Adapter
+rows are excluded from fuzzy matching to preserve direct product identity.

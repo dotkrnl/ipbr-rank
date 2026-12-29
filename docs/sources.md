@@ -39,6 +39,8 @@ eligibility.
 
 ## lmarena
 
+- **Fetch scope**: Uses Hugging Face's public dataset-viewer filter endpoint for overall boards and text creative-writing only, with 5-second pagination spacing and separate resume state. This avoids fetching unused categories; cache hits and stale fallback do not retry the separate optional website overlay.
+
 - **Status**: Verified
 - **API**: LMArena via HuggingFace datasets-server `/rows` (paginated configs `text`, `webdev`, `search`, `document`), supplemented by the live text and code leaderboard pages.
 - **Secret**: None required; if `HF_TOKEN` is set, the fetcher sends it as a HuggingFace bearer token to reduce datasets-server 429s.
@@ -72,38 +74,32 @@ eligibility.
 ## artificial_analysis
 
 - **Status**: Verified
-- **API**: Artificial Analysis `/api/v2/data/llms/models`, `x-api-key` header
-- **Secret**: `AA_API_KEY` (via `--aa-api-key-file` or environment variable)
-- **Cache TTL**: 10 min
+- **API**: Artificial Analysis `/api/v2/language/models`, paginated full response, `x-api-key` header
+- **Secret**: `AA_API_KEY` (via `--aa-api-key-file` or environment variable); `AA_PUBLIC_DATA_LICENSED=1` requires confirmed redistribution rights. No free-tier substitution.
+- **Cache TTL**: 6 hours; preserve the last complete valid response when entitlement, transport, or schema validation fails.
 - **Metrics emitted**: current `GPQA`, `HLE`, `Tau3Banking`, `SciCode`, `AATerminalBench21`, and `LongContextRecall`, plus aggregate, legacy, operational, and pricing diagnostics. The upstream `tau_banking` payload key is emitted under the current tau3 semantic name; `Tau2Bench`, `TauBanking`, `IFBench`, and `TerminalBenchHard` remain historical diagnostics.
 - **Eligibility use**: Current general-reasoning, SciCode, tau3, and long-context leaves are core evidence in their respective roles. Stable retired task metrics may be marked `historical_support`; their values never enter methodology-v3 scores.
 - **Duplicate correction**: current AA general/scientific leaves feed `AAGeneralComposite` once. Aggregate Intelligence/Coding indices do not stack with their components.
-- **Multi-row dedup**: AA ships several rows per logical model. The parser preserves distinct effort rows and ingestion selects the strongest eligible effort; equal-effort duplicate rows keep the highest intelligence observation. Speed/TTFT sentinel zeros are skipped.
+- **Multi-row dedup**: AA ships several rows per logical model. The parser preserves distinct effort rows and ingestion selects the strongest eligible effort; equal-effort duplicate rows keep the highest intelligence observation. Speed/TTFT sentinel zeros are skipped; API v3 means take precedence over retired median diagnostics.
 - **Product tiers**: reasoning labels such as `xhigh` and `max` are eligible configurations of a canonical model. Separately named products such as `GPT-5.5 Pro` are not silently folded into the base `GPT-5.5` record; they require their own catalog entry before ranking.
 - **Ranked-product routing**: vendor-automatic fallback is part of the served product and counts as direct evidence. The fallback disclosure is retained as the winning observation's citation; separately named multi-agent or premium endpoints remain distinct.
 - **Ranking use**: Output speed, TTFT, price, and blended cost are diagnostics only.
 - **DeepSeek snapshots**: generic V4 Flash/Pro observations remain on the original April 2026 products. The later Flash 0731 and Pro 0813 snapshots have separate records. Rolling `deepseek-chat` and `deepseek-reasoner` routes stay unmatched unless a source supplies dated identity evidence.
 - **Fixture**: `data/fixtures/artificial_analysis_llms.json`
 
-The eleven Artificial Analysis evaluation-page sources below parse official
-server-rendered model objects, need no secret, cache for 24 hours, and rename
-fallback-assisted observations to primary direct metrics with an explicit
-routing citation. Their `/models/...` details slug normally defines identity;
-an exact dated label takes precedence when AA reuses a slug for a newer model
-snapshot. The newest label revision and release date win atomically, and the
-upstream display label is retained as provenance.
-
-Each page marks its leaderboard up with schema.org `Dataset` JSON-LD blocks
-and streams the chart cohort as RSC model objects (`initialModels`). Since
-AA's GDPval v2.1 reshuffle the JSON-LD blocks are metadata-only, so they serve
-as the dataset-name schema gate while the RSC objects carry every score; a
-page whose JSON-LD drops an expected dataset name fails rather than silently
-shipping truncated coverage.
-
-- **Fragility note**: Depends on AA's RSC object shape. The parser anchors on
-  `shortName` and reads per-metric fields such as `gdpval`/`gdpvalBreakdown`
-  and `omniscienceBreakdown`; renaming or re-nesting those keys fails the
-  source loudly and needs a parser update.
+The eleven Artificial Analysis evaluation sources retain their IDs and existing
+metric weights. They use the single validated licensed models-list payload
+from `artificial_analysis` and cache their validated snapshots for 24 hours.
+For a targeted live run, include `artificial_analysis` and the desired
+evaluation source with the same cache directory. Historical HTML remains
+readable in offline/best-effort fallback; live HTML scraping is disabled.
+The API exposes explicit keys for legacy Terminal-Bench 4.0 and CritPt, so 4.1
+and CritPt v2 are not silently substituted. GDPval confidence intervals are
+only present when available in the historical page data; no new values are
+invented. 2026-12-29: full API access and rights for systematic public reuse
+must be confirmed before enabling new live AA data. See the
+[API reference](https://artificialanalysis.ai/data-api/docs/reference) and
+[access comparison](https://artificialanalysis.ai/data-api).
 
 ## aa_gdpval_v2
 

@@ -12,29 +12,106 @@ use crate::{
 };
 
 const SOURCE_ID: &str = "artificial_analysis";
-const CACHE_KEY: &str = "artificial_analysis_llms";
-// TODO(aa-v2-retirement): this legacy `/api/v2/data/*` route is being retired
-// 2026-11-04. The documented replacement is the Free/Pro split under
-// `/api/v2/language/models`. We intentionally stay on the legacy route until a
-// Pro-tier key is available: the Pro route (`/api/v2/language/models`) preserves
-// the full evaluations payload, whereas Free (`/api/v2/language/models/free`)
-// carries only intelligence/coding/agentic indices and would silently drop ~11
-// scored AA metrics (GPQA, HLE, MMLUPro, AIME25, SciCode, IFBench,
-// LongContextRecall, Tau2Bench, TerminalBenchHard, LiveCodeBench, Math) plus
-// relocate speed/TTFT into a `performance.*` sub-object. With the current
-// Free-tier key the Pro route returns 403.
-//
-// Migration plan once a Pro key is in hand:
-//   1. Point `URL` at `https://artificialanalysis.ai/api/v2/language/models`.
-//   2. Envelope parsing is already `data[]`-agnostic (siblings like
-//      `tier`/`pagination` are ignored), so no change there.
-//   3. Add `performance.median_output_tokens_per_second` and
-//      `performance.median_time_to_first_token_seconds` to the speed/TTFT
-//      `number_at_paths` fallback lists.
-//   4. If Pro is paginated like Free (`pagination.total_pages`), follow pages.
-//   5. Refresh `data/fixtures/artificial_analysis_llms.json` from the new route
-//      and regenerate the golden scoreboard.
-const URL: &str = "https://artificialanalysis.ai/api/v2/data/llms/models";
+pub(super) const CACHE_KEY: &str = "artificial_analysis_llms";
+// Public redistribution needs an appropriate AA license. The free endpoint
+// omits the scored benchmark fields, so never substitute its headline indices.
+pub(super) const URL: &str = "https://artificialanalysis.ai/api/v2/language/models";
+pub(super) const PUBLIC_LICENSE_ENV: &str = "AA_PUBLIC_DATA_LICENSED";
+pub(super) const API_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+pub(super) fn public_license_configured() -> bool {
+    std::env::var(PUBLIC_LICENSE_ENV).is_ok_and(|v| v == "1" || v == "true")
+}
+
+pub(super) fn is_full_api_payload(payload: &Value) -> bool {
+    matches!(
+        payload.get("tier").and_then(Value::as_str),
+        Some("pro" | "commercial")
+    ) && payload
+        .get("intelligence_index_version")
+        .and_then(Value::as_f64)
+        .is_some()
+}
+
+async fn fetch_api_payload(http: &dyn Http, api_key: &str) -> Result<Value, SourceError> {
+    let headers = [("x-api-key", api_key)];
+    let mut combined = http.get_json(&format!("{URL}?page=1"), &headers).await?;
+    if !is_full_api_payload(&combined) {
+        return Err(SourceError::Parse(
+            "AA full evaluation API entitlement/version missing".into(),
+        ));
+    }
+    let pages = combined
+        .pointer("/pagination/total_pages")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=100).contains(n))
+        .ok_or_else(|| SourceError::Parse("AA missing or invalid page count".into()))?;
+    let tier = combined["tier"].clone();
+    let version = combined["intelligence_index_version"].clone();
+    for page in 1..=pages {
+        let payload = if page == 1 {
+            combined.clone()
+        } else {
+            http.get_json(&format!("{URL}?page={page}"), &headers)
+                .await?
+        };
+        if payload["tier"] != tier
+            || payload["intelligence_index_version"] != version
+            || payload.pointer("/pagination/page").and_then(Value::as_u64) != Some(page)
+            || payload
+                .pointer("/pagination/total_pages")
+                .and_then(Value::as_u64)
+                != Some(pages)
+            || payload
+                .pointer("/pagination/has_more")
+                .and_then(Value::as_bool)
+                != Some(page < pages)
+        {
+            return Err(SourceError::Parse(
+                "AA pagination changed during refresh".into(),
+            ));
+        }
+        let rows = payload
+            .get("data")
+            .and_then(Value::as_array)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| SourceError::Parse("AA empty or missing API page".into()))?;
+        if page > 1 {
+            combined["data"]
+                .as_array_mut()
+                .ok_or_else(|| SourceError::Parse("AA missing first-page data".into()))?
+                .extend(rows.iter().cloned());
+        }
+    }
+    // The persisted envelope is an atomic combined response, not page 1.
+    combined.as_object_mut().unwrap().remove("pagination");
+    let has_benchmark = combined["data"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            [
+                "gpqa_diamond",
+                "gpqa",
+                "hle",
+                "scicode",
+                "aa_lcr",
+                "lcr",
+                "tau_banking",
+            ]
+            .iter()
+            .any(|key| {
+                row.get("evaluations")
+                    .and_then(|e| e.get(key))
+                    .and_then(Value::as_f64)
+                    .is_some()
+            })
+        })
+    });
+    if !has_benchmark {
+        return Err(SourceError::Parse(
+            "AA full response contains no comparable benchmark data".into(),
+        ));
+    }
+    Ok(combined)
+}
 
 pub(crate) fn automatic_fallback_note(label: &str) -> String {
     format!(
@@ -108,7 +185,7 @@ impl Source for ArtificialAnalysisSource {
     }
 
     fn cache_ttl(&self) -> Duration {
-        Duration::from_secs(10 * 60)
+        API_CACHE_TTL
     }
 
     async fn fetch(
@@ -117,6 +194,14 @@ impl Source for ArtificialAnalysisSource {
         opts: FetchOptions<'_>,
         secrets: &SecretStore,
     ) -> Result<Vec<RawRow>, SourceError> {
+        if !opts.offline
+            && !public_license_configured()
+            && secrets.get(SecretRef::AaApiKey).is_some()
+        {
+            return Err(SourceError::MissingSecret(format!(
+                "{PUBLIC_LICENSE_ENV}: confirm public redistribution permission first"
+            )));
+        }
         let payload = if use_cached_json(opts, self.cache_key(), self.cache_ttl()) {
             let Some(dir) = opts.cache_dir else {
                 return Err(SourceError::CacheMiss(format!(
@@ -132,8 +217,7 @@ impl Source for ArtificialAnalysisSource {
             let api_key = secrets
                 .get(SecretRef::AaApiKey)
                 .ok_or_else(|| SourceError::MissingSecret(SOURCE_ID.to_string()))?;
-            let headers = [("x-api-key", api_key)];
-            let payload = http.get_json(URL, &headers).await?;
+            let payload = fetch_api_payload(http, api_key).await?;
             let rows = crate::require_rows(parse_rows(&payload)?)?;
             if let Some(dir) = opts.cache_dir {
                 write_cache_json(dir, self.cache_key(), &payload)?;
@@ -145,6 +229,10 @@ impl Source for ArtificialAnalysisSource {
 }
 
 fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
+    parse_rows_for_source(payload, SOURCE_ID)
+}
+
+fn parse_rows_for_source(payload: &Value, source_id: &str) -> Result<Vec<RawRow>, SourceError> {
     let data = payload
         .get("data")
         .and_then(Value::as_array)
@@ -189,6 +277,7 @@ fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
             .get("model_creator")
             .and_then(|value| value.get("slug"))
             .and_then(Value::as_str)
+            .or_else(|| item.pointer("/model_creator/name").and_then(Value::as_str))
             .or_else(|| {
                 item.get("model_creators")
                     .and_then(|value| value.get("slug"))
@@ -235,7 +324,14 @@ fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
         // two metric names, which double-counted a single derived value across
         // the PLAN and GEN groups. A missing component remains genuinely
         // missing instead of changing the meaning of a blend.
-        let gpqa = number_at_paths(item, &[&["evaluations", "gpqa"], &["gpqa"]]);
+        let gpqa = number_at_paths(
+            item,
+            &[
+                &["evaluations", "gpqa_diamond"],
+                &["evaluations", "gpqa"],
+                &["gpqa"],
+            ],
+        );
         let hle = number_at_paths(item, &[&["evaluations", "hle"], &["hle"]]);
         if let Some(gpqa) = gpqa {
             fields.insert("GPQA".to_string(), Value::from(gpqa * 100.0));
@@ -322,7 +418,14 @@ fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
         // how well a model retrieves information from large input windows.
         // Highly relevant to building (large codebases) and planning (multi-
         // step flows that reference earlier context).
-        if let Some(lcr) = number_at_paths(item, &[&["evaluations", "lcr"], &["lcr"]]) {
+        if let Some(lcr) = number_at_paths(
+            item,
+            &[
+                &["evaluations", "aa_lcr"],
+                &["evaluations", "lcr"],
+                &["lcr"],
+            ],
+        ) {
             fields.insert("LongContextRecall".to_string(), Value::from(lcr * 100.0));
         }
 
@@ -348,6 +451,8 @@ fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
         if let Some(output_speed) = number_at_paths(
             item,
             &[
+                &["performance_v3", "mean_output_tokens_per_second"],
+                &["performance", "median_output_tokens_per_second"],
                 &["median_output_tokens_per_second"],
                 &["median_output_speed"],
                 &["timescaleData", "median_output_speed"],
@@ -360,6 +465,8 @@ fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
         if let Some(ttft) = number_at_paths(
             item,
             &[
+                &["performance_v3", "mean_time_to_first_token_seconds"],
+                &["performance", "median_time_to_first_token_seconds"],
                 &["median_time_to_first_token_seconds"],
                 &["median_ttft"],
                 &["timescaleData", "median_time_to_first_chunk"],
@@ -410,6 +517,15 @@ fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
             fields.insert("BlendedCost".to_string(), Value::from(blended));
         }
 
+        if source_id != SOURCE_ID {
+            fields.retain(|key, _| {
+                matches!(key.as_str(), "ModelId" | "DisplayName" | "CanonicalSlug")
+            });
+            if !evaluations::insert_api_metrics(&mut fields, item, source_id) {
+                continue;
+            }
+        }
+
         if automatic_fallback {
             let fallback_note = item
                 .get("name")
@@ -433,7 +549,7 @@ fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
         }
 
         let row = RawRow {
-            source_id: SOURCE_ID.to_string(),
+            source_id: source_id.to_string(),
             model_name: model_name.to_string(),
             vendor_hint: vendor_hint.map(ToOwned::to_owned),
             fields,
@@ -445,11 +561,7 @@ fn parse_rows(payload: &Value) -> Result<Vec<RawRow>, SourceError> {
             row.vendor_hint.as_deref(),
         );
         let preference = AaVariantPreference::from_row(&row);
-        let priority = row
-            .fields
-            .get("ArtificialAnalysisIntelligence")
-            .and_then(number_like)
-            .unwrap_or(0.0);
+        let priority = intelligence.unwrap_or(0.0);
         match best_by_model.get_mut(&(key.clone(), preference)) {
             Some((best_priority, best_row)) if priority > *best_priority => {
                 *best_priority = priority;
@@ -595,6 +707,79 @@ mod tests {
         ) -> Result<String, SourceError> {
             panic!("unused")
         }
+    }
+
+    struct PagedHttp {
+        fail_second: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Http for PagedHttp {
+        async fn get_json(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+        ) -> Result<Value, SourceError> {
+            assert_eq!(headers, &[("x-api-key", "test-key")]);
+            let page = if url == format!("{URL}?page=1") {
+                1
+            } else {
+                assert_eq!(url, format!("{URL}?page=2"));
+                if self.fail_second {
+                    return Err(SourceError::Http("page 2 denied".into()));
+                }
+                2
+            };
+            Ok(json!({
+                "tier": "commercial", "intelligence_index_version": 5.1,
+                "pagination": {"page": page, "total_pages": 2, "has_more": page == 1},
+                "data": [{"id": format!("id-{page}"), "name": format!("Test Model {page}"),
+                    "slug": format!("test-model-{page}"), "model_creator": {"name":"Test"},
+                    "evaluations": {"gpqa_diamond": 0.75, "aa_lcr": 0.65,
+                        "terminalbench_v4_0": 0.42, "terminalbench_v4_1": 0.99,
+                        "critpt": 0.22, "critpt_v2": 0.88,
+                        "aa_omniscience_accuracy": 0.3, "aa_omniscience_non_hallucination_rate": 0.6},
+                    "performance_v3": {"mean_output_tokens_per_second": 120.0,
+                        "mean_time_to_first_token_seconds": 2.0}
+                }]
+            }))
+        }
+        async fn get_text(&self, _: &str, _: &[(&str, &str)]) -> Result<String, SourceError> {
+            panic!("must not scrape HTML")
+        }
+    }
+
+    #[tokio::test]
+    async fn full_api_fetches_all_pages_and_preserves_benchmark_identity() {
+        let payload = fetch_api_payload(&PagedHttp { fail_second: false }, "test-key")
+            .await
+            .unwrap();
+        let rows = parse_rows(&payload).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(!payload.as_object().unwrap().contains_key("pagination"));
+        assert_eq!(rows[0].fields["GPQA"], json!(75.0));
+        assert_eq!(rows[0].fields["LongContextRecall"], json!(65.0));
+        assert_eq!(rows[0].fields["OutputSpeed"], json!(120.0));
+        assert!(!rows[0].fields.contains_key("AATerminalBench40"));
+        let terminal = parse_rows_for_source(&payload, "aa_terminal_bench_4_0").unwrap();
+        assert_eq!(terminal[0].fields["AATerminalBench40"], json!(42.0));
+        assert_eq!(terminal[0].source_id, "aa_terminal_bench_4_0");
+        let critpt = parse_rows_for_source(&payload, "aa_critpt").unwrap();
+        assert_eq!(critpt[0].fields["CritPt"], json!(22.0));
+        let omni = parse_rows_for_source(&payload, "aa_omniscience").unwrap();
+        assert_eq!(omni[0].fields["AAOmniscienceNonHallucination"], json!(60.0));
+    }
+
+    #[tokio::test]
+    async fn full_api_rejects_partial_results() {
+        assert!(
+            fetch_api_payload(&PagedHttp { fail_second: true }, "test-key")
+                .await
+                .is_err()
+        );
+        assert!(!is_full_api_payload(
+            &json!({"tier": "free", "intelligence_index_version": 5.1})
+        ));
     }
 
     #[test]
